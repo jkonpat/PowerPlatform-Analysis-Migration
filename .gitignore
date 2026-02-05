@@ -1,0 +1,31 @@
+# Power Platform Solution Exports
+*.zip
+
+# Secrets and credentials
+.env
+*.secret
+credentials.json
+
+# Temporary files
+discovered-components.json
+temp/
+tmp/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Node modules (if any JavaScript tooling added later)
+node_modules/
+
+# Python (if any Python tooling added later)
+__pycache__/
+*.pyc
+venv/
+.venv/

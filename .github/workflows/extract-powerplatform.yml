@@ -1,0 +1,422 @@
+name: Extract Power Platform Artifacts
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: windows-latest
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Power Platform Tools
+        uses: microsoft/powerplatform-actions/actions-install@v1
+
+      - name: Authenticate to Power Platform
+        shell: pwsh
+        run: |
+          pac auth create `
+            --name "CI-ServicePrincipal" `
+            --applicationId "${{ secrets.CLIENT_ID }}" `
+            --clientSecret "${{ secrets.CLIENT_SECRET }}" `
+            --tenant "${{ secrets.TENANT_ID }}" `
+            --environment "${{ secrets.ENVIRONMENT_URL }}"
+          
+          pac auth list
+
+      - name: Discover Default Solution Components
+        id: discover
+        shell: pwsh
+        run: |
+          Write-Host "Discovering components in Default Solution..."
+          
+          # Get access token for Dataverse API
+          $tokenResponse = pac auth create `
+            --name "API-Auth" `
+            --applicationId "${{ secrets.CLIENT_ID }}" `
+            --clientSecret "${{ secrets.CLIENT_SECRET }}" `
+            --tenant "${{ secrets.TENANT_ID }}" `
+            --environment "${{ secrets.ENVIRONMENT_URL }}"
+          
+          # Get OAuth token
+          $body = @{
+            client_id     = "${{ secrets.CLIENT_ID }}"
+            client_secret = "${{ secrets.CLIENT_SECRET }}"
+            scope         = "${{ secrets.ENVIRONMENT_URL }}/.default"
+            grant_type    = "client_credentials"
+          }
+          
+          $tokenUrl = "https://login.microsoftonline.com/${{ secrets.TENANT_ID }}/oauth2/v2.0/token"
+          $token = (Invoke-RestMethod -Uri $tokenUrl -Method Post -Body $body).access_token
+          
+          $headers = @{
+            "Authorization" = "Bearer $token"
+            "OData-MaxVersion" = "4.0"
+            "OData-Version" = "4.0"
+            "Accept" = "application/json"
+          }
+          
+          $baseUrl = "${{ secrets.ENVIRONMENT_URL }}/api/data/v9.2"
+          
+          # Get Default Solution ID
+          Write-Host "Fetching Default Solution ID..."
+          $solutionUrl = "$baseUrl/solutions?`$filter=uniquename eq 'Default'&`$select=solutionid,friendlyname"
+          $solutionResponse = Invoke-RestMethod -Uri $solutionUrl -Headers $headers -Method Get
+          
+          if ($solutionResponse.value.Count -eq 0) {
+            Write-Error "Default solution not found!"
+            exit 1
+          }
+          
+          $defaultSolutionId = $solutionResponse.value[0].solutionid
+          Write-Host "Default Solution ID: $defaultSolutionId"
+          
+          # Query all components in Default solution with pagination
+          $allComponents = @()
+          $nextLink = "$baseUrl/solutioncomponents?`$filter=_solutionid_value eq $defaultSolutionId&`$select=componenttype,objectid"
+          
+          do {
+            Write-Host "Querying components (found $($allComponents.Count) so far)..."
+            $response = Invoke-RestMethod -Uri $nextLink -Headers $headers -Method Get
+            $allComponents += $response.value
+            $nextLink = $response.'@odata.nextLink'
+          } while ($nextLink)
+          
+          Write-Host "Total components discovered: $($allComponents.Count)"
+          
+          # Save components to file
+          $allComponents | ConvertTo-Json -Depth 10 | Out-File -FilePath "discovered-components.json" -Encoding utf8
+          
+          # Output summary
+          $componentTypeCounts = $allComponents | Group-Object -Property componenttype | 
+            Sort-Object -Property Count -Descending | 
+            ForEach-Object { "$($_.Name): $($_.Count)" }
+          
+          Write-Host "`nComponent Type Summary:"
+          $componentTypeCounts | ForEach-Object { Write-Host "  $_" }
+
+      - name: Create or Update Holding Solution
+        shell: pwsh
+        run: |
+          Write-Host "Creating/updating holding solution..."
+          
+          # Get access token
+          $body = @{
+            client_id     = "${{ secrets.CLIENT_ID }}"
+            client_secret = "${{ secrets.CLIENT_SECRET }}"
+            scope         = "${{ secrets.ENVIRONMENT_URL }}/.default"
+            grant_type    = "client_credentials"
+          }
+          
+          $tokenUrl = "https://login.microsoftonline.com/${{ secrets.TENANT_ID }}/oauth2/v2.0/token"
+          $token = (Invoke-RestMethod -Uri $tokenUrl -Method Post -Body $body).access_token
+          
+          $headers = @{
+            "Authorization" = "Bearer $token"
+            "OData-MaxVersion" = "4.0"
+            "OData-Version" = "4.0"
+            "Accept" = "application/json"
+            "Content-Type" = "application/json"
+          }
+          
+          $baseUrl = "${{ secrets.ENVIRONMENT_URL }}/api/data/v9.2"
+          
+          # Check if solution already exists
+          Write-Host "Checking for existing DefaultSnapshot solution..."
+          $solutionCheckUrl = "$baseUrl/solutions?`$filter=uniquename eq 'DefaultSnapshot'&`$select=solutionid,friendlyname,version"
+          try {
+            $existingSolution = Invoke-RestMethod -Uri $solutionCheckUrl -Headers $headers -Method Get
+            if ($existingSolution.value.Count -gt 0) {
+              Write-Host "Solution 'DefaultSnapshot' already exists (version $($existingSolution.value[0].version))"
+              Write-Host "Will add new components to existing solution"
+              exit 0
+            }
+          } catch {
+            Write-Host "Could not check for existing solution, will attempt to create"
+          }
+          
+          # Solution doesn't exist, create it
+          Write-Host "Creating new solution 'DefaultSnapshot'..."
+          
+          # First, get or create publisher
+          $publisherCheckUrl = "$baseUrl/publishers?`$filter=uniquename eq 'githubactions'&`$select=publisherid,friendlyname"
+          $publisherId = $null
+          
+          try {
+            $existingPublisher = Invoke-RestMethod -Uri $publisherCheckUrl -Headers $headers -Method Get
+            if ($existingPublisher.value.Count -gt 0) {
+              $publisherId = $existingPublisher.value[0].publisherid
+              Write-Host "Using existing publisher 'githubactions': $publisherId"
+            }
+          } catch {
+            Write-Host "Could not query for publisher"
+          }
+          
+          # Create publisher if it doesn't exist
+          if (-not $publisherId) {
+            Write-Host "Creating publisher 'githubactions'..."
+            $publisherData = @{
+              uniquename = "githubactions"
+              friendlyname = "GitHub Actions"
+              customizationprefix = "gha"
+            }
+            
+            try {
+              $publisherResponse = Invoke-RestMethod -Uri "$baseUrl/publishers" -Headers $headers -Method Post -Body ($publisherData | ConvertTo-Json)
+              $publisherId = $publisherResponse.publisherid
+              Write-Host "Created publisher: $publisherId"
+            } catch {
+              Write-Error "Failed to create publisher: $_"
+              exit 1
+            }
+          }
+          
+          # Create solution
+          $solutionData = @{
+            uniquename = "DefaultSnapshot"
+            friendlyname = "Default Snapshot $(Get-Date -Format 'yyyy-MM-dd')"
+            version = "1.0.0.0"
+            'publisherid@odata.bind' = "/publishers($publisherId)"
+          }
+          
+          try {
+            $solutionResponse = Invoke-RestMethod -Uri "$baseUrl/solutions" -Headers $headers -Method Post -Body ($solutionData | ConvertTo-Json)
+            Write-Host "Solution 'DefaultSnapshot' created successfully"
+          } catch {
+            $errorMessage = $_.Exception.Message
+            if ($errorMessage -match "duplicate|already exists") {
+              Write-Host "Solution already exists (race condition), continuing..."
+            } else {
+              Write-Error "Failed to create solution: $errorMessage"
+              exit 1
+            }
+          }
+
+      - name: Add Components to Holding Solution
+        shell: pwsh
+        run: |
+          Write-Host "Adding components to DefaultSnapshot solution..."
+          
+          # Get access token
+          $body = @{
+            client_id     = "${{ secrets.CLIENT_ID }}"
+            client_secret = "${{ secrets.CLIENT_SECRET }}"
+            scope         = "${{ secrets.ENVIRONMENT_URL }}/.default"
+            grant_type    = "client_credentials"
+          }
+          
+          $tokenUrl = "https://login.microsoftonline.com/${{ secrets.TENANT_ID }}/oauth2/v2.0/token"
+          $token = (Invoke-RestMethod -Uri $tokenUrl -Method Post -Body $body).access_token
+          
+          $headers = @{
+            "Authorization" = "Bearer $token"
+            "OData-MaxVersion" = "4.0"
+            "OData-Version" = "4.0"
+            "Accept" = "application/json"
+            "Content-Type" = "application/json"
+          }
+          
+          $baseUrl = "${{ secrets.ENVIRONMENT_URL }}/api/data/v9.2"
+          
+          # Load discovered components
+          $components = Get-Content "discovered-components.json" | ConvertFrom-Json
+          
+          Write-Host "Processing $($components.Count) components..."
+          
+          $successCount = 0
+          $skipCount = 0
+          $errorCount = 0
+          
+          foreach ($component in $components) {
+            try {
+              $addComponentUrl = "$baseUrl/AddSolutionComponent"
+              $addComponentData = @{
+                ComponentId = $component.objectid
+                ComponentType = $component.componenttype
+                SolutionUniqueName = "DefaultSnapshot"
+                AddRequiredComponents = $true
+              }
+              
+              Invoke-RestMethod -Uri $addComponentUrl -Headers $headers -Method Post -Body ($addComponentData | ConvertTo-Json) | Out-Null
+              $successCount++
+              
+              if ($successCount % 50 -eq 0) {
+                Write-Host "  Progress: $successCount components added..."
+              }
+            } catch {
+              $errorMessage = $_.Exception.Message
+              if ($errorMessage -match "already exists|duplicate") {
+                $skipCount++
+              } else {
+                $errorCount++
+                if ($errorCount -le 10) {
+                  Write-Host "  Warning: Failed to add component $($component.objectid) (type $($component.componenttype)): $errorMessage"
+                }
+              }
+            }
+          }
+          
+          Write-Host "`nComponent Addition Summary:"
+          Write-Host "  Successfully added: $successCount"
+          Write-Host "  Skipped (already in solution): $skipCount"
+          Write-Host "  Errors: $errorCount"
+
+      - name: Export Solution
+        uses: microsoft/powerplatform-actions/export-solution@v1
+        with:
+          environment-url: ${{ secrets.ENVIRONMENT_URL }}
+          app-id: ${{ secrets.CLIENT_ID }}
+          client-secret: ${{ secrets.CLIENT_SECRET }}
+          tenant-id: ${{ secrets.TENANT_ID }}
+          solution-name: DefaultSnapshot
+          solution-output-file: DefaultSnapshot.zip
+          managed: false
+          run-asynchronously: true
+          max-async-wait-time: 60
+
+      - name: Unpack Solution
+        uses: microsoft/powerplatform-actions/unpack-solution@v1
+        with:
+          solution-file: DefaultSnapshot.zip
+          solution-folder: solutions/DefaultSnapshot
+          solution-type: Unmanaged
+          overwrite-files: true
+
+      - name: Generate Component Catalog
+        shell: pwsh
+        run: |
+          Write-Host "Generating component catalog..."
+          
+          $catalogPath = "docs/CATALOG.md"
+          $solutionFolder = "solutions/DefaultSnapshot"
+          
+          # Component type mapping
+          $componentTypeMap = @{
+            1 = "Entity (Table)"
+            2 = "Attribute (Column)"
+            9 = "Option Set"
+            24 = "Form"
+            26 = "View"
+            29 = "Workflow"
+            59 = "Chart"
+            60 = "System Form"
+            61 = "Web Resource"
+            62 = "Site Map"
+            70 = "Field Security Profile"
+            90 = "Plugin Type"
+            91 = "Plugin Assembly"
+            92 = "SDK Message Processing Step"
+            300 = "Canvas App"
+            371 = "Connector"
+            372 = "Connector"
+            380 = "Environment Variable"
+          }
+          
+          # Initialize catalog content
+          $catalog = @"
+# Power Platform Component Catalog
+
+Generated: $(Get-Date -Format "yyyy-MM-dd HH:mm:ss UTC")  
+Solution: DefaultSnapshot  
+Source: Default Environment
+
+## Summary
+
+This catalog lists all Power Platform components extracted from the Default environment solution.
+
+"@
+          
+          # Parse solution XML if exists
+          $solutionXmlPath = Join-Path $solutionFolder "Other\Solution.xml"
+          $components = @()
+          
+          if (Test-Path $solutionXmlPath) {
+            Write-Host "Parsing Solution.xml..."
+            [xml]$solutionXml = Get-Content $solutionXmlPath
+            
+            # Extract component info from solution manifest
+            # Note: Detailed component listing requires parsing individual component folders
+          }
+          
+          # Scan folders for components
+          $componentFolders = @(
+            @{Name="Entities"; Type="Entity (Table)"; Pattern="*.xml"},
+            @{Name="CanvasApps"; Type="Canvas App"; Pattern="*.meta.xml"},
+            @{Name="Workflows"; Type="Workflow"; Pattern="*.xml"},
+            @{Name="WebResources"; Type="Web Resource"; Pattern="*.*"},
+            @{Name="PluginAssemblies"; Type="Plugin Assembly"; Pattern="*.xml"},
+            @{Name="SdkMessageProcessingSteps"; Type="SDK Message Processing Step"; Pattern="*.xml"},
+            @{Name="EnvironmentVariables"; Type="Environment Variable"; Pattern="*.xml"}
+          )
+          
+          $catalog += "`n## Components by Type`n"
+          
+          foreach ($folder in $componentFolders) {
+            $folderPath = Join-Path $solutionFolder $folder.Name
+            
+            if (Test-Path $folderPath) {
+              $files = Get-ChildItem -Path $folderPath -Filter $folder.Pattern -Recurse
+              
+              if ($files.Count -gt 0) {
+                $catalog += "`n### $($folder.Type) ($($files.Count))`n`n"
+                $catalog += "| Logical Name | File Path |`n"
+                $catalog += "|--------------|-----------|`n"
+                
+                foreach ($file in $files) {
+                  $relativePath = $file.FullName.Replace("$PWD\", "").Replace("\", "/")
+                  $logicalName = $file.BaseName -replace '\.meta$', ''
+                  $catalog += "| ``$logicalName`` | [$relativePath]($relativePath) |`n"
+                  
+                  $components += [PSCustomObject]@{
+                    Type = $folder.Type
+                    LogicalName = $logicalName
+                    FilePath = $relativePath
+                  }
+                }
+              }
+            }
+          }
+          
+          # Add summary statistics
+          $typeGroups = $components | Group-Object -Property Type
+          $catalog = $catalog.Replace("## Summary", @"
+## Summary
+
+This catalog lists all Power Platform components extracted from the Default environment solution.
+
+**Total Components:** $($components.Count)
+
+"@)
+          
+          # Save catalog
+          New-Item -ItemType Directory -Path (Split-Path $catalogPath) -Force | Out-Null
+          $catalog | Out-File -FilePath $catalogPath -Encoding utf8
+          
+          Write-Host "Catalog generated at $catalogPath with $($components.Count) components"
+
+      - name: Commit Changes
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          
+          # Add only unpacked solution files and catalog
+          git add solutions/
+          git add docs/CATALOG.md
+          
+          # Check if there are changes to commit
+          $status = git status --porcelain
+          if ($status) {
+            git commit -m "chore: extract DefaultSnapshot [run ${{ github.run_id }}]"
+            git push
+            Write-Host "Changes committed and pushed successfully"
+          } else {
+            Write-Host "No changes to commit"
+          }
